@@ -135,6 +135,27 @@ def test_run_writes_require_same_origin_request_header() -> None:
     assert response.status_code == 403
 
 
+def test_origin_check_uses_public_host_behind_https_proxy() -> None:
+    proxy_headers = {
+        **HEADERS,
+        "Origin": "https://school-test.localhost:8000",
+        "Host": "school-test.localhost:8000",
+    }
+    run_id = start(test_school_client, "hello-world")
+    response = test_school_client.post(
+        f"/api/runs/{run_id}/stop", headers=proxy_headers
+    )
+    assert response.status_code == 200
+
+    run_id = start(test_school_client, "hello-world")
+    response = test_school_client.post(
+        f"/api/runs/{run_id}/stop",
+        headers={**proxy_headers, "Origin": "https://other.localhost:8000"},
+    )
+    assert response.status_code == 403
+    test_school_client.post(f"/api/runs/{run_id}/stop", headers=HEADERS)
+
+
 def test_http_input_and_cursor_replay() -> None:
     output: list[str] = []
     request_id = str(uuid4())

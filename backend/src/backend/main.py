@@ -1,6 +1,7 @@
 import asyncio
 import secrets
 from contextlib import asynccontextmanager, suppress
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
@@ -168,11 +169,24 @@ def require_owner(request: Request) -> str:
     return owner
 
 
+def origin_matches_host(origin: str, host: str) -> bool:
+    parsed = urlsplit(origin)
+    return (
+        parsed.scheme in {"http", "https"}
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.path in {"", "/"}
+        and not parsed.query
+        and not parsed.fragment
+        and parsed.netloc.lower().rstrip(".") == host.lower().rstrip(".")
+    )
+
+
 def check_write_request(request: Request) -> None:
     if request.headers.get("x-exercise-request") != "1":
         raise HTTPException(status_code=403, detail="Invalid request")
     origin = request.headers.get("origin")
-    if origin and origin != f"{request.url.scheme}://{request.headers.get('host', '')}":
+    if origin and not origin_matches_host(origin, request.headers.get("host", "")):
         raise HTTPException(status_code=403, detail="Invalid origin")
 
 
@@ -238,9 +252,10 @@ async def stream_run(websocket: WebSocket, run_id: str) -> None:
     school_id = school_id_from_host(websocket.headers.get("host", ""))
     owner = websocket.cookies.get(COOKIE)
     session = run_manager.get(run_id, school_id, owner) if school_id and owner else None
-    scheme = "https" if websocket.url.scheme == "wss" else "http"
     origin = websocket.headers.get("origin")
-    if session is None or (origin and origin != f"{scheme}://{websocket.headers.get('host', '')}"):
+    if session is None or (
+        origin and not origin_matches_host(origin, websocket.headers.get("host", ""))
+    ):
         await websocket.close(code=1008)
         return
     try:

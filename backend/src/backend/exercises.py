@@ -3,7 +3,6 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
