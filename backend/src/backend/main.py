@@ -1,19 +1,49 @@
+import asyncio
+import secrets
+from contextlib import asynccontextmanager, suppress
+
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from .exercises import ExerciseRegistry
-from .runner import ExerciseRunner
+from .runner import RunManager, RunSession
 from .settings import get_settings
 
 settings = get_settings()
 registry = ExerciseRegistry(settings.exercise_dir)
+run_manager = RunManager(
+    settings.max_output_bytes,
+    settings.disconnect_seconds,
+    settings.max_run_seconds,
+    settings.completed_retention_seconds,
+)
+COOKIE = "fakebook_session"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async def cleanup_loop():
+        while True:
+            await asyncio.sleep(30)
+            await run_manager.sweep()
+
+    cleanup_task = asyncio.create_task(cleanup_loop())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup_task
+        await run_manager.shutdown()
 
 app = FastAPI(
     title=settings.app_name,
     docs_url=None,
     redoc_url=None,
+    lifespan=lifespan,
 )
 
 
@@ -105,31 +135,145 @@ async def health() -> dict[str, str]:
 
 
 @app.get("/api/exercises")
-async def list_exercises(request: Request) -> dict[str, object]:
+async def list_exercises(request: Request, response: Response) -> dict[str, object]:
     school_id = request_school(request)
     school = registry.school(school_id)
     assert school is not None
+    response.headers["Cache-Control"] = "no-store"
+    if not request.cookies.get(COOKIE):
+        response.set_cookie(
+            COOKIE, secrets.token_urlsafe(32), httponly=True,
+            secure=request.url.scheme == "https", samesite="strict", path="/",
+        )
     return {
         "school": school.public_dict(),
         "exercises": [exercise.public_dict() for exercise in registry.list(school_id)],
     }
 
 
-@app.websocket("/api/runs/{exercise_id}")
-async def run_exercise(websocket: WebSocket, exercise_id: str) -> None:
-    school_id = school_id_from_host(websocket.headers.get("host", ""))
-    exercise = registry.get(school_id, exercise_id) if school_id else None
-    if exercise is None or not exercise.include:
-        await websocket.close(code=1008, reason="Unknown exercise")
-        return
+class StartRun(BaseModel):
+    exercise_id: str
+    request_id: str = Field(min_length=8, max_length=100)
 
+
+class RunInput(BaseModel):
+    value: str = Field(max_length=2048)
+    action_id: str = Field(min_length=8, max_length=100)
+
+
+def require_owner(request: Request) -> str:
+    owner = request.cookies.get(COOKIE)
+    if not owner:
+        raise HTTPException(status_code=401, detail="Reload the exercise page")
+    return owner
+
+
+def check_write_request(request: Request) -> None:
+    if request.headers.get("x-exercise-request") != "1":
+        raise HTTPException(status_code=403, detail="Invalid request")
+    origin = request.headers.get("origin")
+    if origin and origin != f"{request.url.scheme}://{request.headers.get('host', '')}":
+        raise HTTPException(status_code=403, detail="Invalid origin")
+
+
+def owned_run(request: Request, run_id: str) -> RunSession:
+    session = run_manager.get(run_id, request_school(request), require_owner(request))
+    if session is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return session
+
+
+@app.post("/api/runs")
+async def start_run(request: Request, body: StartRun, response: Response):
+    check_write_request(request)
+    school_id = request_school(request)
+    owner = require_owner(request)
+    exercise = registry.get(school_id, body.exercise_id)
+    if exercise is None or not exercise.include:
+        raise HTTPException(status_code=404, detail="Unknown exercise")
+    try:
+        session = await run_manager.start(school_id, owner, exercise, body.request_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    response.headers["Cache-Control"] = "no-store"
+    return {"runId": session.id}
+
+
+@app.get("/api/runs/{run_id}/events")
+async def run_events(request: Request, run_id: str, response: Response, after: int = 0):
+    session = owned_run(request, run_id)
+    if after < 0 or after > len(session.events):
+        raise HTTPException(status_code=400, detail="Invalid output cursor")
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "events": session.events_after(after),
+        "cursor": len(session.events),
+        "finished": session.completed_at is not None,
+    }
+
+
+@app.post("/api/runs/{run_id}/input")
+async def run_input(request: Request, run_id: str, body: RunInput, response: Response):
+    check_write_request(request)
+    session = owned_run(request, run_id)
+    if session.process is None and session.completed_at is None:
+        await session.wait_for_events(0, timeout=2)
+    if not await session.send_input(body.action_id, body.value):
+        raise HTTPException(status_code=409, detail="Exercise is no longer running")
+    response.headers["Cache-Control"] = "no-store"
+    return {"accepted": True}
+
+
+@app.post("/api/runs/{run_id}/stop")
+async def stop_run(request: Request, run_id: str, response: Response):
+    check_write_request(request)
+    session = owned_run(request, run_id)
+    await session.stop()
+    response.headers["Cache-Control"] = "no-store"
+    return {"stopping": True}
+
+
+@app.websocket("/api/runs/{run_id}/stream")
+async def stream_run(websocket: WebSocket, run_id: str) -> None:
+    school_id = school_id_from_host(websocket.headers.get("host", ""))
+    owner = websocket.cookies.get(COOKIE)
+    session = run_manager.get(run_id, school_id, owner) if school_id and owner else None
+    scheme = "https" if websocket.url.scheme == "wss" else "http"
+    origin = websocket.headers.get("origin")
+    if session is None or (origin and origin != f"{scheme}://{websocket.headers.get('host', '')}"):
+        await websocket.close(code=1008)
+        return
+    try:
+        cursor = int(websocket.query_params.get("after", "0"))
+    except ValueError:
+        await websocket.close(code=1008)
+        return
+    if cursor < 0 or cursor > len(session.events):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
-    runner = ExerciseRunner(
-        exercise=exercise,
-        websocket=websocket,
-        max_output_bytes=settings.max_output_bytes,
-    )
-    await runner.run()
+
+    async def send_events():
+        nonlocal cursor
+        while True:
+            events = await session.wait_for_events(cursor)
+            session.touch()
+            if not events:
+                await websocket.send_json({"type": "heartbeat"})
+            for event in events:
+                await websocket.send_json(event)
+                cursor = event["seq"]
+                if event["type"] == "completed":
+                    return
+
+    sender = asyncio.create_task(send_events())
+    receiver = asyncio.create_task(websocket.receive_text())
+    try:
+        await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in (sender, receiver):
+            task.cancel()
+        await asyncio.gather(sender, receiver, return_exceptions=True)
 
 
 frontend_dir = settings.frontend_dir.resolve()
@@ -140,7 +284,7 @@ if not (frontend_dir / "index.html").is_file():
 @app.get("/", include_in_schema=False)
 async def school_home(request: Request) -> FileResponse:
     request_school(request)
-    return FileResponse(frontend_dir / "index.html")
+    return FileResponse(frontend_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/style.css", include_in_schema=False)
@@ -150,7 +294,7 @@ async def stylesheet() -> FileResponse:
 
 @app.get("/app.js", include_in_schema=False)
 async def javascript() -> FileResponse:
-    return FileResponse(frontend_dir / "app.js")
+    return FileResponse(frontend_dir / "app.js", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/favicon.svg", include_in_schema=False)
@@ -164,7 +308,7 @@ async def exercise_page(request: Request, exercise_id: str) -> FileResponse:
     exercise = registry.get(school_id, exercise_id)
     if exercise is None or not exercise.include:
         raise HTTPException(status_code=404, detail="Unknown exercise")
-    return FileResponse(frontend_dir / "index.html")
+    return FileResponse(frontend_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")

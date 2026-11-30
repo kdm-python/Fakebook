@@ -90,7 +90,8 @@ The application LXC runs one systemd service and exposes one HTTP port to the
 separate reverse-proxy LXC. See [deploy/README.md](deploy/README.md).
 
 The main Nginx server must preserve the original Host header and proxy normal
-HTTP requests and WebSocket upgrades to the application LXC.
+HTTP requests to the application LXC. WebSockets are optional; the browser
+automatically switches to HTTPS polling if they are blocked or disconnected.
 `deploy/reverse-proxy.example.conf` is a reference for the person managing that
 server; the deployment script does not modify it.
 

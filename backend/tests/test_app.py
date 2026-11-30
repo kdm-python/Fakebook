@@ -1,19 +1,58 @@
+import time
+from uuid import uuid4
+
+import pytest
 from fastapi.testclient import TestClient
 
-from backend.main import app
+from backend.main import app, run_manager
 
 
 client = TestClient(app, base_url="http://miltoncross.localhost:8000")
 test_school_client = TestClient(app, base_url="http://school-test.localhost:8000")
 
 
-def receive_until(websocket, expected_type: str, output: list[str]) -> dict:
-    while True:
-        message = websocket.receive_json()
-        if message["type"] == "output":
-            output.append(message["text"])
-        if message["type"] == expected_type:
-            return message
+@pytest.fixture(scope="module", autouse=True)
+def running_app():
+    with client, test_school_client:
+        yield
+
+
+HEADERS = {"X-Exercise-Request": "1"}
+
+
+def start(client: TestClient, exercise_id: str, request_id: str | None = None) -> str:
+    client.get("/api/exercises")
+    response = client.post(
+        "/api/runs",
+        json={"exercise_id": exercise_id, "request_id": request_id or str(uuid4())},
+        headers=HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["runId"]
+
+
+def events(client: TestClient, run_id: str, cursor: int = 0) -> list[dict]:
+    response = client.get(f"/api/runs/{run_id}/events?after={cursor}")
+    assert response.status_code == 200, response.text
+    return response.json()["events"]
+
+
+def wait_for(client: TestClient, run_id: str, output: list[str], text: str | None = None,
+             cursor: int = 0) -> tuple[dict | None, int]:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        batch = events(client, run_id, cursor)
+        completed = None
+        for message in batch:
+            cursor = message["seq"]
+            if message["type"] == "output":
+                output.append(message["text"])
+            elif message["type"] == "completed":
+                completed = message
+        if (text is not None and text in "".join(output)) or (text is None and completed):
+            return completed, cursor
+        time.sleep(0.02)
+    raise AssertionError(f"Timed out waiting for {text or 'completion'}")
 
 
 def test_health() -> None:
@@ -76,38 +115,61 @@ def test_bare_parent_domain_explains_that_school_is_missing() -> None:
         assert "miltoncross.localhost:8000" in response.text
 
 
-def test_websocket_is_scoped_to_school() -> None:
-    from starlette.websockets import WebSocketDisconnect
-    import pytest
+def test_http_runs_are_scoped_to_school_and_browser() -> None:
+    run_id = start(test_school_client, "hello-world")
+    other_browser = TestClient(app, base_url="http://school-test.localhost:8000")
+    other_browser.get("/api/exercises")
+    assert other_browser.get(f"/api/runs/{run_id}/events").status_code == 404
+    assert client.get(f"/api/runs/{run_id}/events").status_code == 404
+    assert other_browser.post(f"/api/runs/{run_id}/input",
+                              json={"value": "Sam", "action_id": str(uuid4())},
+                              headers=HEADERS).status_code == 404
+    test_school_client.post(f"/api/runs/{run_id}/stop", headers=HEADERS)
 
-    with pytest.raises(WebSocketDisconnect):
-        with test_school_client.websocket_connect("/api/runs/fakebook", headers={"host": "school-test.localhost:8000"}):
-            pass
 
+def test_run_writes_require_same_origin_request_header() -> None:
+    client.get("/api/exercises")
+    response = client.post(
+        "/api/runs", json={"exercise_id": "fakebook", "request_id": str(uuid4())}
+    )
+    assert response.status_code == 403
+
+
+def test_http_input_and_cursor_replay() -> None:
     output: list[str] = []
-    with test_school_client.websocket_connect("/api/runs/hello-world", headers={"host": "school-test.localhost:8000"}) as websocket:
-        receive_until(websocket, "status", output)
-        while "What is your name? " not in "".join(output):
-            receive_until(websocket, "output", output)
-        websocket.send_json({"type": "input", "value": "Sam"})
-        completed = receive_until(websocket, "completed", output)
+    request_id = str(uuid4())
+    run_id = start(test_school_client, "hello-world", request_id)
+    assert start(test_school_client, "hello-world", request_id) == run_id
+    _, cursor = wait_for(test_school_client, run_id, output, "What is your name? ")
+    first = events(test_school_client, run_id, 0)
+    second = events(test_school_client, run_id, 0)
+    assert first == second
+    assert test_school_client.get(f"/api/runs/{run_id}/events").headers["cache-control"] == "no-store"
+    assert [event["seq"] for event in first] == list(range(1, len(first) + 1))
+    action_id = str(uuid4())
+    body = {"value": "Sam", "action_id": action_id}
+    assert test_school_client.post(f"/api/runs/{run_id}/input",
+                                   json=body, headers=HEADERS).status_code == 200
+    assert test_school_client.post(f"/api/runs/{run_id}/input",
+                                   json=body, headers=HEADERS).status_code == 200
+    completed, cursor = wait_for(test_school_client, run_id, output, cursor=cursor)
+    assert events(test_school_client, run_id, cursor) == []
+    assert completed is not None
     assert completed["success"] is True
-    assert "Hello, Sam!" in "".join(output)
+    assert "".join(output).count("Hello, Sam!") == 1
 
 
 def test_original_exercise_success() -> None:
     output: list[str] = []
-    with client.websocket_connect("/api/runs/fakebook", headers={"host": "miltoncross.localhost:8000"}) as websocket:
-        receive_until(websocket, "status", output)
-        while "Please enter your username: " not in "".join(output):
-            receive_until(websocket, "output", output)
-        websocket.send_json({"type": "input", "value": "george"})
-
-        while "Please enter your password: " not in "".join(output):
-            receive_until(websocket, "output", output)
-        websocket.send_json({"type": "input", "value": "RedSimpsons"})
-        completed = receive_until(websocket, "completed", output)
-
+    run_id = start(client, "fakebook")
+    _, cursor = wait_for(client, run_id, output, "Please enter your username: ")
+    client.post(f"/api/runs/{run_id}/input",
+                json={"value": "george", "action_id": str(uuid4())}, headers=HEADERS)
+    _, cursor = wait_for(client, run_id, output, "Please enter your password: ", cursor)
+    client.post(f"/api/runs/{run_id}/input",
+                json={"value": "RedSimpsons", "action_id": str(uuid4())}, headers=HEADERS)
+    completed, _ = wait_for(client, run_id, output, cursor=cursor)
+    assert completed is not None
     assert completed["success"] is True
     assert completed["successPath"] == "/rewards/fakebook/"
     assert "Welcome George" in "".join(output)
@@ -115,25 +177,27 @@ def test_original_exercise_success() -> None:
 
 def test_original_exercise_allows_unlimited_password_retries() -> None:
     output: list[str] = []
-    with client.websocket_connect("/api/runs/fakebook", headers={"host": "miltoncross.localhost:8000"}) as websocket:
-        receive_until(websocket, "status", output)
-        while "Please enter your username: " not in "".join(output):
-            receive_until(websocket, "output", output)
-        websocket.send_json({"type": "input", "value": "george"})
-
-        while "Please enter your password: " not in "".join(output):
-            receive_until(websocket, "output", output)
-        for _ in range(25):
-            websocket.send_json({"type": "input", "value": "wrong"})
-            previous_output_length = len("".join(output))
-            while (
-                "Please enter your password: "
-                not in "".join(output)[previous_output_length:]
-            ):
-                receive_until(websocket, "output", output)
-        websocket.send_json({"type": "input", "value": "RedSimpsons"})
-        completed = receive_until(websocket, "completed", output)
-
+    run_id = start(client, "fakebook")
+    _, cursor = wait_for(client, run_id, output, "Please enter your username: ")
+    client.post(f"/api/runs/{run_id}/input",
+                json={"value": "george", "action_id": str(uuid4())}, headers=HEADERS)
+    _, cursor = wait_for(client, run_id, output, "Please enter your password: ", cursor)
+    for _ in range(25):
+        previous = len("".join(output))
+        client.post(f"/api/runs/{run_id}/input",
+                    json={"value": "wrong", "action_id": str(uuid4())}, headers=HEADERS)
+        deadline = time.monotonic() + 10
+        while "Please enter your password: " not in "".join(output)[previous:]:
+            assert time.monotonic() < deadline
+            for event in events(client, run_id, cursor):
+                cursor = event["seq"]
+                if event["type"] == "output":
+                    output.append(event["text"])
+            time.sleep(0.01)
+    client.post(f"/api/runs/{run_id}/input",
+                json={"value": "RedSimpsons", "action_id": str(uuid4())}, headers=HEADERS)
+    completed, _ = wait_for(client, run_id, output, cursor=cursor)
+    assert completed is not None
     assert completed["success"] is True
     assert completed["successPath"] == "/rewards/fakebook/"
     assert "Incorrect password" in "".join(output)
@@ -141,12 +205,74 @@ def test_original_exercise_allows_unlimited_password_retries() -> None:
 
 def test_running_exercise_can_be_stopped() -> None:
     output: list[str] = []
-    with client.websocket_connect("/api/runs/fakebook", headers={"host": "miltoncross.localhost:8000"}) as websocket:
-        receive_until(websocket, "status", output)
-        while "Please enter your username: " not in "".join(output):
-            receive_until(websocket, "output", output)
-        websocket.send_json({"type": "stop"})
-        completed = receive_until(websocket, "completed", output)
-
+    run_id = start(client, "fakebook")
+    _, cursor = wait_for(client, run_id, output, "Please enter your username: ")
+    assert client.post(f"/api/runs/{run_id}/stop", headers=HEADERS).status_code == 200
+    completed, _ = wait_for(client, run_id, output, cursor=cursor)
+    assert completed is not None
     assert completed["success"] is False
     assert completed["reason"] == "stopped"
+
+
+def test_websocket_stream_can_resume_from_http_cursor() -> None:
+    from starlette.websockets import WebSocketDisconnect
+    import pytest
+
+    run_id = start(test_school_client, "hello-world")
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/api/runs/{run_id}/stream"):
+            pass
+    output: list[str] = []
+    _, cursor = wait_for(test_school_client, run_id, output, "What is your name? ")
+    ws_headers = {
+        "host": "school-test.localhost:8000",
+        "cookie": f"fakebook_session={test_school_client.cookies['fakebook_session']}",
+    }
+    with test_school_client.websocket_connect(
+        f"/api/runs/{run_id}/stream?after={cursor}", headers=ws_headers
+    ) as websocket:
+        test_school_client.post(f"/api/runs/{run_id}/input",
+                                json={"value": "Sam", "action_id": str(uuid4())},
+                                headers=HEADERS)
+        while True:
+            message = websocket.receive_json()
+            if message["type"] == "completed":
+                assert message["success"] is True
+                break
+
+
+def test_websocket_disconnect_does_not_stop_run() -> None:
+    run_id = start(test_school_client, "hello-world")
+    ws_headers = {
+        "host": "school-test.localhost:8000",
+        "cookie": f"fakebook_session={test_school_client.cookies['fakebook_session']}",
+    }
+    with test_school_client.websocket_connect(
+        f"/api/runs/{run_id}/stream", headers=ws_headers
+    ) as websocket:
+        while websocket.receive_json()["type"] != "output":
+            pass
+        websocket.send_text("detach")
+    output: list[str] = []
+    _, cursor = wait_for(test_school_client, run_id, output, "What is your name? ")
+    response = test_school_client.post(
+        f"/api/runs/{run_id}/input",
+        json={"value": "Sam", "action_id": str(uuid4())}, headers=HEADERS,
+    )
+    assert response.status_code == 200
+    completed, _ = wait_for(test_school_client, run_id, output, cursor=cursor)
+    assert completed is not None and completed["success"] is True
+
+
+def test_abandoned_run_expires_and_completed_events_are_cleaned_up() -> None:
+    run_id = start(test_school_client, "hello-world")
+    output: list[str] = []
+    _, cursor = wait_for(test_school_client, run_id, output, "What is your name? ")
+    session = run_manager.sessions[run_id]
+    session.last_seen -= run_manager.disconnect_seconds + 1
+    test_school_client.portal.call(run_manager.sweep)
+    completed, _ = wait_for(test_school_client, run_id, output, cursor=cursor)
+    assert completed is not None and completed["reason"] == "disconnected"
+    session.completed_at -= run_manager.retention_seconds + 1
+    test_school_client.portal.call(run_manager.sweep)
+    assert test_school_client.get(f"/api/runs/{run_id}/events").status_code == 404

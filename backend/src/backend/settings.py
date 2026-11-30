@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     exercise_dir: Path = BACKEND_DIR / "exercises"
     school_domains: str = "bytelets.org,localhost"
     max_output_bytes: int = Field(default=100_000, gt=0)
+    disconnect_seconds: int = Field(default=600, gt=0)
+    max_run_seconds: int = Field(default=3600, gt=0)
+    completed_retention_seconds: int = Field(default=600, gt=0)
 
 
 @lru_cache

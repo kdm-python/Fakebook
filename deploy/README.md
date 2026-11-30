@@ -67,8 +67,9 @@ curl http://APPLICATION_LXC_IP:8000/api/health
 ## 3. Configure the main Nginx LXC
 
 Use `reverse-proxy.example.conf` as a reference. Replace `192.0.2.20` with the
-application LXC address. Keep the original Host header, and use WebSocket upgrade
-headers for interactive input. The same virtual host can serve each configured
+application LXC address. Keep the original Host header. Ordinary HTTPS requests
+carry run control, input, and polling; WebSocket upgrade headers are only needed
+for the optional output stream. The same virtual host can serve each configured
 school subdomain; TLS and DNS are managed on the main Nginx LXC.
 
 ## 4. Inspect service logs
